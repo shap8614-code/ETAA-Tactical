@@ -22,9 +22,11 @@ jobs:
             echo "PROJECT_DIR=${SUBDIR:-extracted_project}" >> $GITHUB_ENV
           fi
 
-      - name: Fix Babel version (ETARGET fix)
+      - name: Clean lockfiles and inspect package.json
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
+          rm -f package-lock.json yarn.lock pnpm-lock.yaml bun.lockb
+          cat package.json
           node -e '
             const fs = require("fs");
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
@@ -76,8 +78,7 @@ jobs:
             }
           '
           eas init --account sameer1133 --non-interactive --force
-          if [ ! -f eas.json ]; then
-            cat << 'EOF' > eas.json
+          cat << 'EOF' > eas.json
           {
             "cli": { "version": ">= 10.0.0" },
             "build": {
@@ -88,7 +89,6 @@ jobs:
             }
           }
           EOF
-          fi
 
       - name: Build APK
         working-directory: ${{ env.PROJECT_DIR }}
