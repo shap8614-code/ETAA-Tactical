@@ -22,6 +22,27 @@ jobs:
             echo "PROJECT_DIR=${SUBDIR:-extracted_project}" >> $GITHUB_ENV
           fi
 
+      - name: Fix package versions & lockfile
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          rm -f package-lock.json yarn.lock pnpm-lock.yaml
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            for (const section of ["dependencies", "devDependencies"]) {
+              if (!pkg[section]) continue;
+              if (pkg[section]["@babel/traverse"]) {
+                pkg[section]["@babel/traverse"] = "^7.25.0";
+              }
+              for (const k of Object.keys(pkg[section])) {
+                if (typeof pkg[section][k] === "string" && pkg[section][k].includes("7.29.16")) {
+                  pkg[section][k] = "^7.25.0";
+                }
+              }
+            }
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2));
+          '
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
@@ -29,7 +50,7 @@ jobs:
 
       - name: Install dependencies
         working-directory: ${{ env.PROJECT_DIR }}
-        run: npm install
+        run: npm install --legacy-peer-deps
 
       - name: Setup EAS CLI
         run: npm install -g eas-cli
