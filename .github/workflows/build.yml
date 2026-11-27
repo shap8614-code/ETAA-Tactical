@@ -1,111 +1,130 @@
 name: Build Android APK
+
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eas-android-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
+    name: Validate and build preview APK
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - name: Checkout
+      - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Extract project zip
+      - name: Locate Expo project
+        id: locate
+        shell: bash
         run: |
-          mkdir -p extracted_project
-          unzip -q ETAA_Final.zip -d extracted_project
-          if [ -f extracted_project/package.json ]; then
-            echo "PROJECT_DIR=extracted_project" >> $GITHUB_ENV
+          set -euo pipefail
+          if [[ -f package.json ]]; then
+            project_dir="."
+          elif [[ -f ETAA_Stage1/package.json ]]; then
+            project_dir="ETAA_Stage1"
+          elif [[ -f ETAA_Android_Build_Kit/ETAA_Stage1/package.json ]]; then
+            project_dir="ETAA_Android_Build_Kit/ETAA_Stage1"
           else
-            SUBDIR=$(find extracted_project -maxdepth 2 -name "package.json" -printf '%h\n' | head -n 1)
-            echo "PROJECT_DIR=${SUBDIR:-extracted_project}" >> $GITHUB_ENV
+            ZIP_FILE=""
+            for z in ETAA_Android_Build_Kit.zip ETAA_Final.zip; do
+              if [[ -f "$z" ]]; then
+                ZIP_FILE="$z"
+                break
+              fi
+            done
+            if [[ -z "$ZIP_FILE" ]]; then
+              echo "No project directory or zip archive found." >&2
+              exit 1
+            fi
+            mkdir -p .ci-project
+            unzip -q -o "$ZIP_FILE" -d .ci-project
+            project_json="$(find .ci-project -maxdepth 5 -type f -name package.json -not -path '*/node_modules/*' -print -quit)"
+            if [[ -z "$project_json" ]]; then
+              echo "$ZIP_FILE does not contain a project package.json" >&2
+              exit 1
+            fi
+            project_dir="$(dirname "$project_json")"
           fi
 
-      - name: Clean lockfiles and fix package.json
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          rm -f package-lock.json yarn.lock pnpm-lock.yaml bun.lockb
-          node -e '
-            const fs = require("fs");
-            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            for (const section of ["dependencies", "devDependencies"]) {
-              if (!pkg[section]) continue;
-              if (pkg[section]["@babel/traverse"]) {
-                pkg[section]["@babel/traverse"] = "^7.25.0";
-              }
-              for (const k of Object.keys(pkg[section])) {
-                if (typeof pkg[section][k] === "string" && pkg[section][k].includes("7.29.16")) {
-                  pkg[section][k] = "^7.25.0";
-                }
-              }
-            }
-            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2));
-          '
+          if [[ ! -f "$project_dir/package-lock.json" ]]; then
+            echo "Missing $project_dir/package-lock.json. Commit the npm lockfile; CI will not regenerate it." >&2
+            exit 1
+          fi
 
-      - name: Setup Node
+          echo "dir=$project_dir" >> "$GITHUB_OUTPUT"
+          echo "Expo project: $project_dir"
+
+      - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ${{ steps.locate.outputs.dir }}/package-lock.json
 
-      - name: Install dependencies and sync lockfile
-        working-directory: ${{ env.PROJECT_DIR }}
+      - name: Install locked dependencies
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: npm ci --no-audit --no-fund
+
+      - name: Check Expo SDK dependency compatibility
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: npx expo install --check
+
+      - name: Type-check TypeScript
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: npm run typecheck
+
+      - name: Verify EAS project configuration
+        working-directory: ${{ steps.locate.outputs.dir }}
+        shell: bash
         run: |
-          npm install --legacy-peer-deps
-          rm -rf node_modules
-          npm install --legacy-peer-deps --package-lock-only || npm install --legacy-peer-deps
+          node <<'NODE'
+          const fs = require('node:fs');
+          const appPath = 'app.json';
+          const easPath = 'eas.json';
+          const appRoot = JSON.parse(fs.readFileSync(appPath, 'utf8'));
+          const app = appRoot.expo;
+          const eas = JSON.parse(fs.readFileSync(easPath, 'utf8'));
 
-      - name: Setup EAS CLI
-        run: npm install -g eas-cli
-
-      - name: Link Expo Project & Configure EAS
-        working-directory: ${{ env.PROJECT_DIR }}
-        env:
-          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
-        run: |
-          printf "legacy-peer-deps=true\n" > .npmrc
-          node -e '
-            const fs = require("fs");
-            const appFile = fs.existsSync("app.json") ? "app.json" : null;
-            if (appFile) {
-              const app = JSON.parse(fs.readFileSync(appFile, "utf8"));
-              if (app.expo) {
-                app.expo.owner = "sameer1133";
-                if (app.expo.extra && app.expo.extra.eas) {
-                  delete app.expo.extra.eas.projectId;
-                }
-                if (!app.expo.android) app.expo.android = {};
-                if (!app.expo.android.package) app.expo.android.package = "com.sameer1133.etaatactical";
-                fs.writeFileSync(appFile, JSON.stringify(app, null, 2));
-              }
-            }
-          '
-          eas init --account sameer1133 --non-interactive --force
-          cat << 'EOF' > eas.json
-          {
-            "cli": {
-              "version": ">= 10.0.0",
-              "appVersionSource": "local"
-            },
-            "build": {
-              "preview": {
-                "android": { "buildType": "apk" },
-                "env": {
-                  "NPM_CONFIG_LEGACY_PEER_DEPS": "true"
-                }
-              },
-              "production": {
-                "android": { "buildType": "apk" },
-                "env": {
-                  "NPM_CONFIG_LEGACY_PEER_DEPS": "true"
-                }
-              }
-            }
+          app.owner = 'sameer1133';
+          app.extra = app.extra || {};
+          app.extra.eas = app.extra.eas || {};
+          if (!app.extra.eas.projectId) {
+            app.extra.eas.projectId = '1d446f28-28e9-49d5-94d6-f9485a2920f0';
           }
-          EOF
+          app.android = app.android || {};
+          if (!app.android.package) {
+            app.android.package = 'com.sameer1133.etaatactical';
+          }
+          fs.writeFileSync(appPath, JSON.stringify(appRoot, null, 2));
 
-      - name: Build APK
-        working-directory: ${{ env.PROJECT_DIR }}
+          const projectId = app?.extra?.eas?.projectId;
+          if (!projectId || !/^[0-9a-f-]{36}$/i.test(projectId)) {
+            throw new Error('Link the project once with EAS and commit expo.extra.eas.projectId in app.json.');
+          }
+          if (app?.android?.package !== 'com.sameer1133.etaatactical') {
+            throw new Error('app.json must define expo.android.package as "com.sameer1133.etaatactical".');
+          }
+          if (eas?.build?.preview?.android?.buildType !== 'apk') {
+            throw new Error('eas.json must configure build.preview.android.buildType as "apk".');
+          }
+          console.log(`Linked Expo project: ${projectId}`);
+          NODE
+
+      - name: Build Android APK on EAS
+        working-directory: ${{ steps.locate.outputs.dir }}
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
-        run: eas build --platform android --profile preview --non-interactive
+        run: |
+          if [[ -z "${EXPO_TOKEN:-}" ]]; then
+            echo "Add an Expo access token as the GitHub Actions secret EXPO_TOKEN." >&2
+            exit 1
+          fi
+          npx --yes eas-cli@latest build --platform android --profile preview --non-interactive
