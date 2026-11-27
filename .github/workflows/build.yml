@@ -22,10 +22,9 @@ jobs:
             echo "PROJECT_DIR=${SUBDIR:-extracted_project}" >> $GITHUB_ENV
           fi
 
-      - name: Fix package versions & lockfile
+      - name: Fix Babel version (ETARGET fix)
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          rm -f package-lock.json yarn.lock pnpm-lock.yaml
           node -e '
             const fs = require("fs");
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
