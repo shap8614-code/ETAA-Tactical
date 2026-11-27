@@ -22,11 +22,10 @@ jobs:
             echo "PROJECT_DIR=${SUBDIR:-extracted_project}" >> $GITHUB_ENV
           fi
 
-      - name: Clean lockfiles and inspect package.json
+      - name: Clean lockfiles and fix package.json
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           rm -f package-lock.json yarn.lock pnpm-lock.yaml bun.lockb
-          cat package.json
           node -e '
             const fs = require("fs");
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
@@ -49,9 +48,12 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install dependencies
+      - name: Install dependencies and sync lockfile
         working-directory: ${{ env.PROJECT_DIR }}
-        run: npm install --legacy-peer-deps
+        run: |
+          npm install --legacy-peer-deps
+          rm -rf node_modules
+          npm install --legacy-peer-deps --package-lock-only || npm install --legacy-peer-deps
 
       - name: Setup EAS CLI
         run: npm install -g eas-cli
@@ -61,6 +63,7 @@ jobs:
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
         run: |
+          printf "legacy-peer-deps=true\n" > .npmrc
           node -e '
             const fs = require("fs");
             const appFile = fs.existsSync("app.json") ? "app.json" : null;
@@ -80,12 +83,23 @@ jobs:
           eas init --account sameer1133 --non-interactive --force
           cat << 'EOF' > eas.json
           {
-            "cli": { "version": ">= 10.0.0" },
+            "cli": {
+              "version": ">= 10.0.0",
+              "appVersionSource": "local"
+            },
             "build": {
               "preview": {
-                "android": { "buildType": "apk" }
+                "android": { "buildType": "apk" },
+                "env": {
+                  "NPM_CONFIG_LEGACY_PEER_DEPS": "true"
+                }
               },
-              "production": {}
+              "production": {
+                "android": { "buildType": "apk" },
+                "env": {
+                  "NPM_CONFIG_LEGACY_PEER_DEPS": "true"
+                }
+              }
             }
           }
           EOF
