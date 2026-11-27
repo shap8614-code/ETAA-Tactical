@@ -46,7 +46,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Install dependencies
         working-directory: ${{ env.PROJECT_DIR }}
@@ -54,6 +54,42 @@ jobs:
 
       - name: Setup EAS CLI
         run: npm install -g eas-cli
+
+      - name: Link Expo Project & Configure EAS
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const appFile = fs.existsSync("app.json") ? "app.json" : null;
+            if (appFile) {
+              const app = JSON.parse(fs.readFileSync(appFile, "utf8"));
+              if (app.expo) {
+                app.expo.owner = "sameer1133";
+                if (app.expo.extra && app.expo.extra.eas) {
+                  delete app.expo.extra.eas.projectId;
+                }
+                if (!app.expo.android) app.expo.android = {};
+                if (!app.expo.android.package) app.expo.android.package = "com.sameer1133.etaatactical";
+                fs.writeFileSync(appFile, JSON.stringify(app, null, 2));
+              }
+            }
+          '
+          eas init --account sameer1133 --non-interactive --force
+          if [ ! -f eas.json ]; then
+            cat << 'EOF' > eas.json
+          {
+            "cli": { "version": ">= 10.0.0" },
+            "build": {
+              "preview": {
+                "android": { "buildType": "apk" }
+              },
+              "production": {}
+            }
+          }
+          EOF
+          fi
 
       - name: Build APK
         working-directory: ${{ env.PROJECT_DIR }}
