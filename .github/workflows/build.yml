@@ -1,0 +1,41 @@
+name: Build Android APK
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Extract project zip
+        run: |
+          mkdir -p extracted_project
+          unzip -q ETAA_Final.zip -d extracted_project
+          if [ -f extracted_project/package.json ]; then
+            echo "PROJECT_DIR=extracted_project" >> $GITHUB_ENV
+          else
+            SUBDIR=$(find extracted_project -maxdepth 2 -name "package.json" -printf '%h\n' | head -n 1)
+            echo "PROJECT_DIR=${SUBDIR:-extracted_project}" >> $GITHUB_ENV
+          fi
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm install
+
+      - name: Setup EAS CLI
+        run: npm install -g eas-cli
+
+      - name: Build APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: eas build --platform android --profile preview --non-interactive
