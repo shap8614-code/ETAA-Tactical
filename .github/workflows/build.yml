@@ -16,7 +16,6 @@ jobs:
         run: |
           mkdir project
           unzip -q ETAA_Fixed_Ready.zip -d project
-          # البحث عن مجلد package.json
           SUBDIR=$(find project -maxdepth 2 -name "package.json" -printf '%h\n' | head -n 1)
           echo "PROJECT_DIR=$SUBDIR" >> $GITHUB_ENV
 
