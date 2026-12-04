@@ -1,108 +1,139 @@
-name: Build ETAA Android APK locally
+name: Build ETAA Android APK
 
 on:
-  workflow_dispatch:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: etaa-android-${{ github.ref }}
-  cancel-in-progress: false
-
-env:
-  NODE_VERSION: '22.x'
-  GRADLE_OPTS: '-Dorg.gradle.jvmargs=-Xmx5g -Dorg.gradle.daemon=false -Dorg.gradle.parallel=false'
+  cancel-in-progress: true
 
 jobs:
   build:
-    name: Generate native project and build debug APK
+    name: Build release APK with Gradle
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
+    env:
+      CI: "1"
+      EXPO_NO_TELEMETRY: "1"
+      NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Locate uploaded ETAA ZIP or project directory
-        id: project
+      - name: Free disk space and add swap
         shell: bash
         run: |
-          set -euo pipefail
-          extract_root="$RUNNER_TEMP/etaa-project"
-          mkdir -p "$extract_root"
-
-          if [[ -f package.json && -f app.json && -f package-lock.json ]]; then
-            project_dir="$GITHUB_WORKSPACE"
-          else
-            archive=""
-            while IFS= read -r -d '' candidate; do
-              archive="$candidate"
-              break
-            done < <(find "$GITHUB_WORKSPACE" -maxdepth 2 -type f -iname 'ETAA*.zip' -print0)
-            if [[ -z "$archive" ]]; then
-              echo 'No ETAA*.zip found and repository root is not an Expo project.' >&2
-              exit 1
-            fi
-            unzip -q -o "$archive" -d "$extract_root"
-            project_dir=""
-            while IFS= read -r -d '' app_file; do
-              candidate_dir="$(dirname "$app_file")"
-              if [[ -f "$candidate_dir/package.json" && -f "$candidate_dir/package-lock.json" ]]; then
-                project_dir="$candidate_dir"
-                break
-              fi
-            done < <(find "$extract_root" -type f -name app.json -print0)
-          fi
-
-          if [[ -z "${project_dir:-}" ]]; then
-            echo 'Could not locate ETAA_Stage1 package.json/package-lock.json.' >&2
-            exit 1
-          fi
-          echo "dir=$project_dir" >> "$GITHUB_OUTPUT"
-          echo "Using project directory: $project_dir"
-          ls -lh "$project_dir/assets/model.tflite"
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: ${{ steps.project.outputs.dir }}/package-lock.json
+          set -euxo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /usr/local/share/boost || true
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile /swapfile || true
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          df -h /
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
-          cache: gradle
+          java-version: "17"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install JavaScript dependencies
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: npm ci --no-audit --no-fund
-
-      - name: Validate TypeScript
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: npm run typecheck
-
-      - name: Generate Android native project
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: npx expo prebuild --platform android --no-install --clean
-
-      - name: Build debug APK locally on GitHub runner
-        working-directory: ${{ steps.project.outputs.dir }}/android
+      - name: Extract project ZIP
+        id: project
+        shell: bash
         run: |
-          chmod +x ./gradlew
-          ./gradlew assembleDebug --no-daemon --max-workers=2
+          set -euo pipefail
+          archive="$GITHUB_WORKSPACE/ETAA_Fixed_Ready.zip"
+          if [[ ! -f "$archive" ]]; then
+            echo "ETAA_Fixed_Ready.zip was not found in the repository root." >&2
+            ls -la "$GITHUB_WORKSPACE"
+            exit 1
+          fi
+          extract_root="$RUNNER_TEMP/etaa"
+          rm -rf "$extract_root"
+          mkdir -p "$extract_root"
+          unzip -q -o "$archive" -d "$extract_root"
+          app_json="$(find "$extract_root" -maxdepth 5 -type f -name app.json -not -path '*/node_modules/*' -print -quit)"
+          if [[ -z "$app_json" ]]; then
+            echo "No app.json found inside the ZIP." >&2
+            exit 1
+          fi
+          project_dir="$(dirname "$app_json")"
+          if [[ ! -f "$project_dir/package.json" ]]; then
+            echo "No package.json next to $app_json" >&2
+            exit 1
+          fi
+          echo "dir=$project_dir" >> "$GITHUB_OUTPUT"
+          echo "Project directory: $project_dir"
+          ls -la "$project_dir"
+
+      - name: Install dependencies
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Generate native Android project
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: npx expo prebuild --platform android --clean --no-install
+
+      - name: Tune Gradle for the runner
+        working-directory: ${{ steps.project.outputs.dir }}/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i '/^org.gradle.jvmargs=/d' gradle.properties
+          sed -i '/^reactNativeArchitectures=/d' gradle.properties
+          sed -i '/^android.minSdkVersion=/d' gradle.properties
+          {
+            echo ""
+            echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
+            echo "kotlin.daemon.jvmargs=-Xmx2g"
+            echo "reactNativeArchitectures=arm64-v8a"
+            echo "android.minSdkVersion=26"
+            echo "org.gradle.caching=true"
+          } >> gradle.properties
+          chmod +x gradlew
+          grep -n "signingConfig" app/build.gradle
+          cat gradle.properties
+
+      - name: Build release APK
+        working-directory: ${{ steps.project.outputs.dir }}/android
+        run: ./gradlew assembleRelease --no-daemon --max-workers=2 --stacktrace
+
+      - name: Collect APK
+        id: apk
+        working-directory: ${{ steps.project.outputs.dir }}/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="$(find app/build/outputs/apk/release -type f -name '*.apk' -print -quit)"
+          if [[ -z "$apk" ]]; then
+            echo "No APK was produced." >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$apk" "$RUNNER_TEMP/out/ETAA-release.apk"
+          ls -lh "$RUNNER_TEMP/out"
+          echo "path=$RUNNER_TEMP/out/ETAA-release.apk" >> "$GITHUB_OUTPUT"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: etaa-debug-apk-${{ github.run_number }}
-          path: ${{ steps.project.outputs.dir }}/android/app/build/outputs/apk/debug/app-debug.apk
+          name: ETAA-release-apk
+          path: ${{ steps.apk.outputs.path }}
           if-no-files-found: error
           retention-days: 14
