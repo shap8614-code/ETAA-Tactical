@@ -4,186 +4,162 @@ on:
   push:
     branches:
       - main
+    paths:
+      - ETAA_Fixed_Ready.zip
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: etaa-android-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  build:
-    name: Build Android Release APK
+  build-apk:
+    name: Prebuild and assemble APK
     runs-on: ubuntu-latest
     timeout-minutes: 90
-
     env:
-      CI: "true"
+      CI: "1"
+      CMAKE_BUILD_PARALLEL_LEVEL: "1"
+      MAKEFLAGS: "-j1"
+      NODE_OPTIONS: "--max-old-space-size=4096"
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Set up Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Set up Java 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          packages: ""
-
-      - name: Extract project ZIP
+      - name: Extract and locate the Expo project
         id: project
         shell: bash
         run: |
           set -euo pipefail
 
           archive="$GITHUB_WORKSPACE/ETAA_Fixed_Ready.zip"
+          extract_dir="$RUNNER_TEMP/etaa-source"
 
-          if [[ ! -f "$archive" ]]; then
-            archive="$(
-              find "$GITHUB_WORKSPACE" \
-                -maxdepth 1 \
-                -type f \
-                -iname "ETAA_Fixed_Ready.zip" \
-                -print \
-                -quit
-            )"
-          fi
-
-          if [[ -z "${archive:-}" || ! -f "$archive" ]]; then
+          if [[ ! -s "$archive" ]]; then
             echo "ETAA_Fixed_Ready.zip was not found in the repository root." >&2
             exit 1
           fi
 
-          extract_root="$RUNNER_TEMP/etaa-project"
-          rm -rf "$extract_root"
-          mkdir -p "$extract_root"
+          rm -rf "$extract_dir"
+          mkdir -p "$extract_dir"
+          unzip -q -o "$archive" -d "$extract_dir"
 
-          unzip -q -o "$archive" -d "$extract_root"
+          project_dir=""
+          while IFS= read -r -d '' package_json; do
+            candidate="$(dirname "$package_json")"
+            if [[ -f "$candidate/app.json" ]]; then
+              project_dir="$candidate"
+              break
+            fi
+          done < <(
+            find "$extract_dir" \
+              -mindepth 1 -maxdepth 8 \
+              -type f -name package.json \
+              -not -path '*/node_modules/*' \
+              -print0
+          )
 
-          project_dir="$(
-            find "$extract_root" \
-              -type f \
-              -name "package.json" \
-              -not -path "*/node_modules/*" \
-              -print0 |
-            while IFS= read -r -d "" package_file; do
-              candidate_dir="$(dirname "$package_file")"
-
-              if [[ \
-                -f "$candidate_dir/app.json" && \
-                -f "$candidate_dir/package-lock.json" \
-              ]]; then
-                printf "%s\n" "$candidate_dir"
-                break
-              fi
-            done
-          )"
-
-          if [[ -z "${project_dir:-}" ]]; then
-            echo "A valid Expo project was not found inside ETAA_Fixed_Ready.zip." >&2
+          if [[ -z "$project_dir" ]]; then
+            echo "Could not find a project directory containing package.json and app.json." >&2
             exit 1
           fi
 
-          echo "project_dir=$project_dir" >> "$GITHUB_OUTPUT"
-          echo "Using project directory: $project_dir"
+          if [[ ! -s "$project_dir/assets/model.tflite" ]]; then
+            echo "Required model file assets/model.tflite is missing or empty." >&2
+            exit 1
+          fi
 
-      - name: Install dependencies
-        working-directory: ${{ steps.project.outputs.project_dir }}
+          echo "dir=$project_dir" >> "$GITHUB_OUTPUT"
+          echo "Project directory: $project_dir"
+          ls -lh "$project_dir/assets/model.tflite"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
         shell: bash
         run: |
           set -euo pipefail
-          npm install --legacy-peer-deps
-
-      - name: Generate native Android project
-        working-directory: ${{ steps.project.outputs.project_dir }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          npx expo prebuild --platform android --clean
-
-      - name: Install Android SDK components
-        shell: bash
-        run: |
-          set -euo pipefail
-
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
-
-          sdkmanager --install \
+          sdkmanager \
             "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0" \
-            "cmake;3.22.1" \
-            "ndk;27.1.12297006"
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.1.12297006" \
+            "cmake;3.22.1"
 
-      - name: Configure release signing keystore
-        working-directory: ${{ steps.project.outputs.project_dir }}
+      - name: Install JavaScript dependencies
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Generate the Android native project
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: npx expo prebuild --platform android --clean
+
+      - name: Limit native build parallelism
+        working-directory: ${{ steps.project.outputs.dir }}
         shell: bash
-        env:
-          ETAA_KEYSTORE_PATH: ${{ steps.project.outputs.project_dir }}/android/app/etaa-release.keystore
-          ETAA_KEYSTORE_PASSWORD: etaa-ci-password
-          ETAA_KEY_ALIAS: etaa-ci
-          ETAA_KEY_PASSWORD: etaa-ci-password
+        run: |
+          set -euo pipefail
+          test -f android/gradle.properties
+          cat >> android/gradle.properties <<'PROPERTIES'
+
+          # Limit memory-intensive native compilation on the hosted runner.
+          org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8
+          org.gradle.parallel=false
+          org.gradle.workers.max=2
+          org.gradle.daemon=false
+          kotlin.compiler.execution.strategy=in-process
+          reactNativeArchitectures=arm64-v8a
+          PROPERTIES
+
+      - name: Build release APK
+        working-directory: ${{ steps.project.outputs.dir }}/android
+        run: ./gradlew --no-daemon --max-workers=2 assembleRelease
+
+      - name: Verify and stage APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
         run: |
           set -euo pipefail
 
-          keytool -genkeypair \
-            -v \
-            -keystore "$ETAA_KEYSTORE_PATH" \
-            -storetype JKS \
-            -storepass "$ETAA_KEYSTORE_PASSWORD" \
-            -keypass "$ETAA_KEY_PASSWORD" \
-            -alias "$ETAA_KEY_ALIAS" \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=ETAA CI, OU=CI, O=ETAA, L=CI, ST=CI, C=US"
+          apk="$(find android/app/build/outputs/apk/release \
+            -maxdepth 1 -type f -name '*.apk' -print -quit)"
 
-          cat >> android/app/build.gradle <<'GRADLE'
+          if [[ -z "$apk" || ! -s "$apk" ]]; then
+            echo "Gradle did not produce a release APK." >&2
+            exit 1
+          fi
 
-          android {
-              signingConfigs {
-                  etaaCiRelease {
-                      storeFile file(System.getenv("ETAA_KEYSTORE_PATH"))
-                      storePassword System.getenv("ETAA_KEYSTORE_PASSWORD")
-                      keyAlias System.getenv("ETAA_KEY_ALIAS")
-                      keyPassword System.getenv("ETAA_KEY_PASSWORD")
-                  }
-              }
+          if ! unzip -Z1 "$apk" | grep -Eiq '\.tflite$'; then
+            echo "The APK does not contain a TFLite model asset." >&2
+            exit 1
+          fi
 
-              buildTypes {
-                  release {
-                      signingConfig signingConfigs.etaaCiRelease
-                  }
-              }
-          }
-          GRADLE
-
-      - name: Build release APK with Gradle
-        working-directory: ${{ steps.project.outputs.project_dir }}/android
-        shell: bash
-        env:
-          ETAA_KEYSTORE_PATH: ${{ steps.project.outputs.project_dir }}/android/app/etaa-release.keystore
-          ETAA_KEYSTORE_PASSWORD: etaa-ci-password
-          ETAA_KEY_ALIAS: etaa-ci
-          ETAA_KEY_PASSWORD: etaa-ci-password
-          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8
-        run: |
-          set -euo pipefail
-          chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon --stacktrace --max-workers=2
+          mkdir -p "$RUNNER_TEMP/etaa-apk"
+          cp "$apk" "$RUNNER_TEMP/etaa-apk/ETAA-preview-arm64.apk"
+          ls -lh "$RUNNER_TEMP/etaa-apk/ETAA-preview-arm64.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ETAA-release-apk
-          path: ${{ steps.project.outputs.project_dir }}/android/app/build/outputs/apk/release/*.apk
+          name: ETAA-preview-arm64
+          path: ${{ runner.temp }}/etaa-apk/ETAA-preview-arm64.apk
           if-no-files-found: error
           retention-days: 14
