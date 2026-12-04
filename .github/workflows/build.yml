@@ -1,12 +1,9 @@
-name: Build ETAA Android APK
+name: Build ETAA Android APK locally
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - ETAA_Fixed_Ready.zip
   workflow_dispatch:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -15,151 +12,97 @@ concurrency:
   group: etaa-android-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  NODE_VERSION: '22.x'
+  GRADLE_OPTS: '-Dorg.gradle.jvmargs=-Xmx5g -Dorg.gradle.daemon=false -Dorg.gradle.parallel=false'
+
 jobs:
-  build-apk:
-    name: Prebuild and assemble APK
+  build:
+    name: Generate native project and build debug APK
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    env:
-      CI: "1"
-      CMAKE_BUILD_PARALLEL_LEVEL: "1"
-      MAKEFLAGS: "-j1"
-      NODE_OPTIONS: "--max-old-space-size=4096"
-
     steps:
       - name: Check out repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v4
 
-      - name: Extract and locate the Expo project
+      - name: Locate uploaded ETAA ZIP or project directory
         id: project
         shell: bash
         run: |
           set -euo pipefail
+          extract_root="$RUNNER_TEMP/etaa-project"
+          mkdir -p "$extract_root"
 
-          archive="$GITHUB_WORKSPACE/ETAA_Fixed_Ready.zip"
-          extract_dir="$RUNNER_TEMP/etaa-source"
-
-          if [[ ! -s "$archive" ]]; then
-            echo "ETAA_Fixed_Ready.zip was not found in the repository root." >&2
-            exit 1
-          fi
-
-          rm -rf "$extract_dir"
-          mkdir -p "$extract_dir"
-          unzip -q -o "$archive" -d "$extract_dir"
-
-          project_dir=""
-          while IFS= read -r -d '' package_json; do
-            candidate="$(dirname "$package_json")"
-            if [[ -f "$candidate/app.json" ]]; then
-              project_dir="$candidate"
+          if [[ -f package.json && -f app.json && -f package-lock.json ]]; then
+            project_dir="$GITHUB_WORKSPACE"
+          else
+            archive=""
+            while IFS= read -r -d '' candidate; do
+              archive="$candidate"
               break
+            done < <(find "$GITHUB_WORKSPACE" -maxdepth 2 -type f -iname 'ETAA*.zip' -print0)
+            if [[ -z "$archive" ]]; then
+              echo 'No ETAA*.zip found and repository root is not an Expo project.' >&2
+              exit 1
             fi
-          done < <(
-            find "$extract_dir" \
-              -mindepth 1 -maxdepth 8 \
-              -type f -name package.json \
-              -not -path '*/node_modules/*' \
-              -print0
-          )
-
-          if [[ -z "$project_dir" ]]; then
-            echo "Could not find a project directory containing package.json and app.json." >&2
-            exit 1
+            unzip -q -o "$archive" -d "$extract_root"
+            project_dir=""
+            while IFS= read -r -d '' app_file; do
+              candidate_dir="$(dirname "$app_file")"
+              if [[ -f "$candidate_dir/package.json" && -f "$candidate_dir/package-lock.json" ]]; then
+                project_dir="$candidate_dir"
+                break
+              fi
+            done < <(find "$extract_root" -type f -name app.json -print0)
           fi
 
-          if [[ ! -s "$project_dir/assets/model.tflite" ]]; then
-            echo "Required model file assets/model.tflite is missing or empty." >&2
+          if [[ -z "${project_dir:-}" ]]; then
+            echo 'Could not locate ETAA_Stage1 package.json/package-lock.json.' >&2
             exit 1
           fi
-
           echo "dir=$project_dir" >> "$GITHUB_OUTPUT"
-          echo "Project directory: $project_dir"
+          echo "Using project directory: $project_dir"
           ls -lh "$project_dir/assets/model.tflite"
 
-      - name: Set up Node.js 22
-        uses: actions/setup-node@v5
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ${{ steps.project.outputs.dir }}/package-lock.json
 
       - name: Set up Java 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
           cache: gradle
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Android SDK packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.0.0" \
-            "ndk;27.1.12297006" \
-            "cmake;3.22.1"
-
       - name: Install JavaScript dependencies
         working-directory: ${{ steps.project.outputs.dir }}
-        run: npm install --legacy-peer-deps --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
-      - name: Generate the Android native project
+      - name: Validate TypeScript
         working-directory: ${{ steps.project.outputs.dir }}
-        run: npx expo prebuild --platform android --clean
+        run: npm run typecheck
 
-      - name: Limit native build parallelism
+      - name: Generate Android native project
         working-directory: ${{ steps.project.outputs.dir }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -f android/gradle.properties
-          cat >> android/gradle.properties <<'PROPERTIES'
+        run: npx expo prebuild --platform android --no-install --clean
 
-          # Limit memory-intensive native compilation on the hosted runner.
-          org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8
-          org.gradle.parallel=false
-          org.gradle.workers.max=2
-          org.gradle.daemon=false
-          kotlin.compiler.execution.strategy=in-process
-          reactNativeArchitectures=arm64-v8a
-          PROPERTIES
-
-      - name: Build release APK
+      - name: Build debug APK locally on GitHub runner
         working-directory: ${{ steps.project.outputs.dir }}/android
-        run: ./gradlew --no-daemon --max-workers=2 assembleRelease
-
-      - name: Verify and stage APK
-        working-directory: ${{ steps.project.outputs.dir }}
-        shell: bash
         run: |
-          set -euo pipefail
-
-          apk="$(find android/app/build/outputs/apk/release \
-            -maxdepth 1 -type f -name '*.apk' -print -quit)"
-
-          if [[ -z "$apk" || ! -s "$apk" ]]; then
-            echo "Gradle did not produce a release APK." >&2
-            exit 1
-          fi
-
-          if ! unzip -Z1 "$apk" | grep -Eiq '\.tflite$'; then
-            echo "The APK does not contain a TFLite model asset." >&2
-            exit 1
-          fi
-
-          mkdir -p "$RUNNER_TEMP/etaa-apk"
-          cp "$apk" "$RUNNER_TEMP/etaa-apk/ETAA-preview-arm64.apk"
-          ls -lh "$RUNNER_TEMP/etaa-apk/ETAA-preview-arm64.apk"
+          chmod +x ./gradlew
+          ./gradlew assembleDebug --no-daemon --max-workers=2
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ETAA-preview-arm64
-          path: ${{ runner.temp }}/etaa-apk/ETAA-preview-arm64.apk
+          name: etaa-debug-apk-${{ github.run_number }}
+          path: ${{ steps.project.outputs.dir }}/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
